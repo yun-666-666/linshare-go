@@ -21,12 +21,13 @@ public class MainActivity extends Activity {
  @Override public void onCreate(Bundle saved) {
   super.onCreate(saved);
   getWindow().setStatusBarColor(Color.TRANSPARENT);getWindow().setStatusBarContrastEnforced(false);getWindow().setNavigationBarColor(Color.rgb(238,242,248));
-  if(Build.VERSION.SDK_INT>=30){getWindow().setDecorFitsSystemWindows(false);applyBarAppearance(false);}else getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE|View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+  if(Build.VERSION.SDK_INT>=30)getWindow().setDecorFitsSystemWindows(false);else getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE|View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
   startForegroundService(new Intent(this,ShareService.class));
   LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);root.setBackgroundColor(Color.rgb(238,242,248));
   root.setOnApplyWindowInsetsListener((v,insets)->{android.graphics.Insets bars=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.ime());statusInset=Math.round(bars.top/getResources().getDisplayMetrics().density);v.setPadding(bars.left,0,bars.right,bars.bottom);applyStatusInset();return insets;});
   TextView loading=new TextView(this);loading.setText("邻享\n正在启动…");loading.setTextSize(18);loading.setTextColor(Color.rgb(59,102,245));loading.setGravity(Gravity.CENTER);root.addView(loading,new LinearLayout.LayoutParams(-1,-1));
   web=new WebView(this);web.setVisibility(View.GONE);web.setBackgroundColor(Color.rgb(238,242,248));root.addView(web,new LinearLayout.LayoutParams(-1,-1));setContentView(root);
+  applyBarAppearance(false);
   WebSettings settings=web.getSettings();settings.setJavaScriptEnabled(true);settings.setDomStorageEnabled(true);settings.setAllowFileAccess(false);settings.setAllowContentAccess(true);settings.setMediaPlaybackRequiresUserGesture(true);settings.setSupportMultipleWindows(false);
   web.addJavascriptInterface(new Bridge(),"Android");
   web.setWebViewClient(new WebViewClient(){@Override public void onPageFinished(WebView view,String url){applyStatusInset();showRequestedDownloads();}
@@ -49,13 +50,15 @@ public class MainActivity extends Activity {
   int bg=dark?Color.rgb(11,14,21):Color.rgb(238,242,248);
   getWindow().setNavigationBarColor(bg);
   if(web!=null)web.setBackgroundColor(bg);
+  View decor=getWindow().getDecorView();
+  if(decor==null)return;
   if(Build.VERSION.SDK_INT>=30){
-   WindowInsetsController c=getWindow().getInsetsController();
+   WindowInsetsController c=decor.getWindowInsetsController();
    if(c!=null){int mask=WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS|WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;c.setSystemBarsAppearance(dark?0:mask,mask);}
   }else{
    int flags=View.SYSTEM_UI_FLAG_LAYOUT_STABLE|View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN;
    if(!dark)flags|=View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-   getWindow().getDecorView().setSystemUiVisibility(flags);
+   decor.setSystemUiVisibility(flags);
   }
  }
  private void applyStatusInset(){if(web!=null)web.evaluateJavascript("document.documentElement.style.setProperty('--status-inset','"+statusInset+"px')",null);}
