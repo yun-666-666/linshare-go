@@ -20,13 +20,13 @@ public class MainActivity extends Activity {
  private int statusInset;
  @Override public void onCreate(Bundle saved) {
   super.onCreate(saved);
-  getWindow().setStatusBarColor(Color.TRANSPARENT);getWindow().setStatusBarContrastEnforced(false);getWindow().setNavigationBarColor(Color.rgb(17,21,27));
-  if(Build.VERSION.SDK_INT>=30)getWindow().setDecorFitsSystemWindows(false);else getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE|View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
+  getWindow().setStatusBarColor(Color.TRANSPARENT);getWindow().setStatusBarContrastEnforced(false);getWindow().setNavigationBarColor(Color.rgb(238,242,248));
+  if(Build.VERSION.SDK_INT>=30){getWindow().setDecorFitsSystemWindows(false);applyBarAppearance(false);}else getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE|View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
   startForegroundService(new Intent(this,ShareService.class));
-  LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);root.setBackgroundColor(Color.rgb(17,19,32));
+  LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);root.setBackgroundColor(Color.rgb(238,242,248));
   root.setOnApplyWindowInsetsListener((v,insets)->{android.graphics.Insets bars=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.ime());statusInset=Math.round(bars.top/getResources().getDisplayMetrics().density);v.setPadding(bars.left,0,bars.right,bars.bottom);applyStatusInset();return insets;});
-  TextView loading=new TextView(this);loading.setText("邻享\n正在启动附近共享……");loading.setTextSize(20);loading.setTextColor(Color.rgb(213,245,138));loading.setGravity(Gravity.CENTER);root.addView(loading,new LinearLayout.LayoutParams(-1,-1));
-  web=new WebView(this);web.setVisibility(View.GONE);web.setBackgroundColor(Color.rgb(17,21,27));root.addView(web,new LinearLayout.LayoutParams(-1,-1));setContentView(root);
+  TextView loading=new TextView(this);loading.setText("邻享\n正在启动…");loading.setTextSize(18);loading.setTextColor(Color.rgb(59,102,245));loading.setGravity(Gravity.CENTER);root.addView(loading,new LinearLayout.LayoutParams(-1,-1));
+  web=new WebView(this);web.setVisibility(View.GONE);web.setBackgroundColor(Color.rgb(238,242,248));root.addView(web,new LinearLayout.LayoutParams(-1,-1));setContentView(root);
   WebSettings settings=web.getSettings();settings.setJavaScriptEnabled(true);settings.setDomStorageEnabled(true);settings.setAllowFileAccess(false);settings.setAllowContentAccess(true);settings.setMediaPlaybackRequiresUserGesture(true);settings.setSupportMultipleWindows(false);
   web.addJavascriptInterface(new Bridge(),"Android");
   web.setWebViewClient(new WebViewClient(){@Override public void onPageFinished(WebView view,String url){applyStatusInset();showRequestedDownloads();}
@@ -45,10 +45,25 @@ public class MainActivity extends Activity {
    handler.post(()->{if(!destroyed){TextView error=new TextView(this);error.setText("共享服务未能启动。请重新打开邻享。\n可在应用日志中查看原因。");error.setTextColor(Color.WHITE);error.setPadding(30,80,30,30);setContentView(error);}});
   }).start();
  }
+ private void applyBarAppearance(boolean dark){
+  int bg=dark?Color.rgb(11,14,21):Color.rgb(238,242,248);
+  getWindow().setNavigationBarColor(bg);
+  if(web!=null)web.setBackgroundColor(bg);
+  if(Build.VERSION.SDK_INT>=30){
+   WindowInsetsController c=getWindow().getInsetsController();
+   if(c!=null){int mask=WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS|WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;c.setSystemBarsAppearance(dark?0:mask,mask);}
+  }else{
+   int flags=View.SYSTEM_UI_FLAG_LAYOUT_STABLE|View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN;
+   if(!dark)flags|=View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+   getWindow().getDecorView().setSystemUiVisibility(flags);
+  }
+ }
  private void applyStatusInset(){if(web!=null)web.evaluateJavascript("document.documentElement.style.setProperty('--status-inset','"+statusInset+"px')",null);}
  private boolean isLocal(String url){Uri uri=Uri.parse(url);return "http".equals(uri.getScheme())&&"127.0.0.1".equals(uri.getHost())&&uri.getPort()==48773;}
  @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request==10&&chooser!=null){ArrayList<Uri> uris=new ArrayList<>();if(result==RESULT_OK&&data!=null){if(data.getClipData()!=null){for(int i=0;i<data.getClipData().getItemCount();i++)uris.add(data.getClipData().getItemAt(i).getUri());}else if(data.getData()!=null)uris.add(data.getData());for(Uri uri:uris)try{getContentResolver().takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION);}catch(SecurityException ignored){}}chooser.onReceiveValue(uris.isEmpty()?null:uris.toArray(new Uri[0]));chooser=null;}}
  public class Bridge {
+  @JavascriptInterface public void setTheme(boolean dark){runOnUiThread(()->applyBarAppearance(dark));}
+  @JavascriptInterface public boolean isIgnoringBatteryOptimizations(){PowerManager power=(PowerManager)getSystemService(POWER_SERVICE);return power!=null&&power.isIgnoringBatteryOptimizations(getPackageName());}
   @JavascriptInterface public void appBackgroundSettings(){runOnUiThread(()->startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:"+getPackageName()))));}
   @JavascriptInterface public void backgroundSettings(){runOnUiThread(()->{PowerManager power=(PowerManager)getSystemService(POWER_SERVICE);Intent intent=power.isIgnoringBatteryOptimizations(getPackageName())?new Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS):new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,Uri.parse("package:"+getPackageName()));try{startActivity(intent);}catch(ActivityNotFoundException e){startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:"+getPackageName())));}});}
   @JavascriptInterface public void copyText(String text){((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("邻享",text));}
@@ -59,7 +74,7 @@ public class MainActivity extends Activity {
  }
  private void showRequestedDownloads(){if(getIntent().getBooleanExtra("showDownloads",false)){getIntent().removeExtra("showDownloads");web.evaluateJavascript("if(typeof showDownloads==='function')showDownloads()",null);}}
  @Override protected void onNewIntent(Intent intent){super.onNewIntent(intent);setIntent(intent);showRequestedDownloads();}
- @Override protected void onResume(){super.onResume();if(web!=null)web.evaluateJavascript("if(typeof load===\"function\")load()",null);}
+ @Override protected void onResume(){super.onResume();try{startForegroundService(new Intent(this,ShareService.class));}catch(Exception ignored){}if(web!=null)web.evaluateJavascript("if(typeof load===\"function\")load();if(typeof updateBackgroundWarning===\"function\")updateBackgroundWarning()",null);}
  @Override public void onBackPressed(){web.evaluateJavascript("!!document.querySelector('dialog[open]')",value->{if("true".equals(value))web.evaluateJavascript("document.querySelector('dialog[open]').close()",null);else moveTaskToBack(true);});}
  @Override protected void onDestroy(){destroyed=true;if(chooser!=null)chooser.onReceiveValue(null);web.destroy();super.onDestroy();}
 }

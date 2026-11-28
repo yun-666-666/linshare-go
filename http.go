@@ -212,6 +212,7 @@ func (a *App) localHandler() http.Handler {
 			return
 		}
 		a.shelf = next
+		a.catalogChanged()
 		writeJSON(w, map[string]bool{"ok": true})
 	})
 	mux.HandleFunc("POST /api/items/{id}/visibility", func(w http.ResponseWriter, r *http.Request) {
@@ -233,6 +234,7 @@ func (a *App) localHandler() http.Handler {
 					return
 				}
 				a.shelf = next
+				a.catalogChanged()
 				writeJSON(w, map[string]bool{"ok": true})
 				return
 			}
@@ -269,11 +271,17 @@ func (a *App) localHandler() http.Handler {
 		}
 		p.Code = body.Code
 		a.mu.Unlock()
-		a.refresh(r.Context())
+		if err := a.refresh(r.Context()); err != nil {
+			fail(w, err)
+			return
+		}
 		writeJSON(w, map[string]bool{"ok": true})
 	})
 	mux.HandleFunc("POST /api/refresh", func(w http.ResponseWriter, r *http.Request) {
-		a.refresh(r.Context())
+		if err := a.discoverAndRefresh(r.Context()); err != nil {
+			fail(w, err)
+			return
+		}
 		writeJSON(w, map[string]bool{"ok": true})
 	})
 	mux.HandleFunc("GET /api/content/{peer}/{id}", a.content)

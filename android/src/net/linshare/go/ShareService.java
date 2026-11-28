@@ -2,6 +2,7 @@ package net.linshare.go;
 
 import android.app.*;
 import android.content.*;
+import android.content.pm.ServiceInfo;
 import android.net.wifi.WifiManager;
 import android.os.*;
 import java.io.*;
@@ -16,38 +17,47 @@ public class ShareService extends Service {
  private PowerManager.WakeLock wakeLock;
  private volatile boolean destroyed;
  private Boolean lastEnabled;
+ private NotificationManager manager;
  private static final String HOME="http://127.0.0.1:48773";
  private Notification notification(boolean enabled) {
-  PendingIntent open=PendingIntent.getActivity(this,0,new Intent(this,MainActivity.class),PendingIntent.FLAG_IMMUTABLE);
-  PendingIntent toggle=PendingIntent.getService(this,1,new Intent(this,ShareService.class).setAction("toggle"),PendingIntent.FLAG_IMMUTABLE);
+  Intent openIntent=new Intent(this,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP|Intent.FLAG_ACTIVITY_CLEAR_TOP);
+  PendingIntent open=PendingIntent.getActivity(this,0,openIntent,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
+  PendingIntent toggle=PendingIntent.getService(this,1,new Intent(this,ShareService.class).setAction("toggle"),PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
   return new Notification.Builder(this,"sharing").setSmallIcon(getResources().getIdentifier("notification_icon","drawable",getPackageName()))
-   .setContentTitle(enabled?"邻享正在附近共享":"邻享共享已暂停").setContentText("点击打开共享空间 · 熄屏可继续运行").setContentIntent(open).setOngoing(true)
+   .setContentTitle(enabled?"邻享正在附近共享":"邻享共享已暂停").setContentText("点击打开共享空间 · 后台持续运行").setContentIntent(open).setOngoing(true)
    .addAction(new Notification.Action.Builder(null,enabled?"关闭共享":"开启共享",toggle).build()).build();
  }
  @Override public void onCreate() {
   super.onCreate(); startupError=null;
-  NotificationManager manager=getSystemService(NotificationManager.class);
+  manager=getSystemService(NotificationManager.class);
   manager.createNotificationChannel(new NotificationChannel("sharing","附近共享",NotificationManager.IMPORTANCE_LOW));
-  startForeground(1,notification(true));
+  startForeground(1,notification(true),ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
   WifiManager wifi=(WifiManager)getApplicationContext().getSystemService(WIFI_SERVICE);
   multicast=wifi.createMulticastLock("linshare-discovery");multicast.setReferenceCounted(false);multicast.acquire();
-  wifiLock=wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF,"linshare-sharing");wifiLock.setReferenceCounted(false);
-  wakeLock=((PowerManager)getSystemService(POWER_SERVICE)).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"linshare:sharing");wakeLock.setReferenceCounted(false);
+  wifiLock=wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF,"linshare-sharing");wifiLock.setReferenceCounted(false);wifiLock.acquire();
+  wakeLock=((PowerManager)getSystemService(POWER_SERVICE)).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"linshare:sharing");wakeLock.setReferenceCounted(false);wakeLock.acquire();
+  ensureCore();
+ }
+ private synchronized void ensureCore() {
+  if(destroyed||(core!=null&&core.isAlive()))return;
+  startupError=null;
   try {
    File data=new File(getFilesDir(),"shelf");data.mkdirs();NetworkSnapshot.write(data);
    ProcessBuilder builder=new ProcessBuilder(getApplicationInfo().nativeLibraryDir+"/libcore.so","-data",data.getAbsolutePath(),"-name",Build.MODEL,"-no-open");
    builder.directory(getFilesDir());builder.environment().put("HOME",getFilesDir().getAbsolutePath());builder.environment().put("TMPDIR",getCacheDir().getAbsolutePath());
-   builder.redirectErrorStream(true);builder.redirectOutput(ProcessBuilder.Redirect.appendTo(new File(getFilesDir(),"core.log")));core=builder.start();
-   new Thread(()->{while(!destroyed&&core.isAlive()){
+   builder.redirectErrorStream(true);builder.redirectOutput(ProcessBuilder.Redirect.appendTo(new File(getFilesDir(),"core.log")));
+   final java.lang.Process started=builder.start();
+   core=started;
+   new Thread(()->{while(!destroyed&&started.isAlive()){
     try {NetworkSnapshot.write(data);JSONObject state=request("/api/state",null);boolean enabled=state.getJSONObject("self").getBoolean("enabled");boolean auto=state.getJSONObject("self").optBoolean("autoSave");
-     synchronized(this){if(!destroyed){boolean active=enabled||auto||AppDownloads.get(this).isActive();if(active){if(!wakeLock.isHeld())wakeLock.acquire();if(!wifiLock.isHeld())wifiLock.acquire();}else{if(wakeLock.isHeld())wakeLock.release();if(wifiLock.isHeld())wifiLock.release();}}}
+     synchronized(ShareService.this){if(!destroyed){boolean active=enabled||auto||AppDownloads.get(ShareService.this).isActive();if(active){if(!wakeLock.isHeld())wakeLock.acquire();if(!wifiLock.isHeld())wifiLock.acquire();if(!multicast.isHeld())multicast.acquire();}else{if(wakeLock.isHeld())wakeLock.release();if(wifiLock.isHeld())wifiLock.release();}}}
      if(lastEnabled==null||lastEnabled!=enabled){manager.notify(1,notification(enabled));lastEnabled=enabled;}
-     AppDownloads.get(this).importLegacy(state.getJSONArray("peers"));
-     if(auto)AppDownloads.get(this).autoSave(state.getJSONArray("peers"));
+     AppDownloads.get(ShareService.this).importLegacy(state.getJSONArray("peers"));
+     if(auto)AppDownloads.get(ShareService.this).autoSave(state.getJSONArray("peers"));
     }catch(Exception e){android.util.Log.w("LinShare","Service update failed",e);}
     try{Thread.sleep(3000);}catch(InterruptedException e){return;}
    }}).start();
-   new Thread(()->{try{int code=core.waitFor();if(!destroyed)startupError="共享服务已退出（"+code+"），请重新打开应用。";}catch(InterruptedException ignored){}}).start();
+   new Thread(()->{try{int code=started.waitFor();if(!destroyed)startupError="共享服务已退出（"+code+"），请重新打开应用。";}catch(InterruptedException ignored){}}).start();
   }catch(Exception e){startupError="共享服务启动失败："+e.getMessage();android.util.Log.e("LinShare","Go core failed",e);stopSelf();}
  }
  private JSONObject request(String path,JSONObject body)throws Exception {
@@ -57,6 +67,7 @@ public class ShareService extends Service {
   }finally{c.disconnect();}
  }
  @Override public int onStartCommand(Intent intent,int flags,int id){
+  ensureCore();
   if(intent!=null&&("toggle".equals(intent.getAction())||"stop".equals(intent.getAction())))new Thread(()->{try{JSONObject self=request("/api/state",null).getJSONObject("self");self.put("enabled","stop".equals(intent.getAction())?false:!self.getBoolean("enabled"));request("/api/settings",self);}catch(Exception e){android.util.Log.e("LinShare","Toggle sharing failed",e);}}).start();
   return START_STICKY;
  }

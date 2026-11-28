@@ -44,13 +44,13 @@ func openWindow(url string) {
 	defer w.Destroy()
 	w.SetSize(640, 540, webview.HintMin)
 	dwmSetAttribute := windows.NewLazySystemDLL("dwmapi.dll").NewProc("DwmSetWindowAttribute")
-	// DWM colors use COLORREF (0x00BBGGRR), matching the dark sharing surface.
+	// DWM colors use COLORREF (0x00BBGGRR), matching the light sharing surface.
 	for _, attribute := range []struct{ id, value uint32 }{
-		{20, 1},          // Dark native window controls.
+		{20, 0},          // Light native window controls.
 		{33, 2},          // Rounded window corners.
-		{34, 0x005b463c}, // Border: #3c465b.
-		{35, 0x0033231b}, // Caption: #1b2333.
-		{36, 0x00f5e5dc}, // Title: #dce5f5.
+		{34, 0x00e6dce0}, // Border: subtle cool gray.
+		{35, 0x00f8f2ee}, // Caption: #eef2f8.
+		{36, 0x002a170f}, // Title: #0f172a.
 	} {
 		dwmSetAttribute.Call(uintptr(w.Window()), uintptr(attribute.id), uintptr(unsafe.Pointer(&attribute.value)), 4)
 	}

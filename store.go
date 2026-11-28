@@ -45,17 +45,21 @@ type Peer struct {
 	OfflineSince time.Time `json:"offlineSince"`
 	Error        string    `json:"error,omitempty"`
 	Code         string    `json:"-"`
+	revision     uint64
 }
 type App struct {
-	mu        sync.RWMutex
-	refreshMu sync.Mutex
-	dir       string
-	shelf     Shelf
-	peers     map[string]*Peer
-	port      int
-	uiURL     string
-	saveError string
-	client    *http.Client
+	mu          sync.RWMutex
+	refreshGate chan struct{}
+	refreshNow  chan struct{}
+	announceNow chan struct{}
+	revision    uint64
+	dir         string
+	shelf       Shelf
+	peers       map[string]*Peer
+	port        int
+	uiURL       string
+	saveError   string
+	client      *http.Client
 }
 
 func randomID() string {
@@ -70,6 +74,10 @@ func openApp(dir, name string) (*App, error) {
 		return nil, err
 	}
 	a := &App{dir: dir, peers: map[string]*Peer{}, client: &http.Client{Timeout: 6 * time.Second, Transport: &http.Transport{Proxy: nil, DialContext: netDialer.DialContext}, CheckRedirect: func(r *http.Request, via []*http.Request) error { return http.ErrUseLastResponse }}}
+	a.refreshGate = make(chan struct{}, 1)
+	a.refreshNow = make(chan struct{}, 1)
+	a.announceNow = make(chan struct{}, 1)
+	a.revision = uint64(time.Now().UnixNano())
 	data, err := os.ReadFile(filepath.Join(dir, "shelf.json"))
 	if err == nil {
 		if err = json.Unmarshal(data, &a.shelf); err != nil {
@@ -217,6 +225,7 @@ func (a *App) add(name, typ, text string, r io.Reader) (Item, error) {
 		return item, err
 	}
 	a.shelf = next
+	a.catalogChanged()
 	return item, nil
 }
 func (a *App) remove(id string) error {
@@ -240,6 +249,7 @@ func (a *App) remove(id string) error {
 		return err
 	}
 	a.shelf = next
+	a.catalogChanged()
 	if found.Kind != "text" {
 		_ = os.Remove(filepath.Join(a.dir, "files", id))
 	}

@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -24,6 +25,7 @@ type announcement struct {
 	Name     string `json:"name"`
 	Port     int    `json:"port"`
 	Reply    bool   `json:"reply"`
+	Revision uint64 `json:"revision,omitempty"`
 }
 type Catalog struct {
 	ID      string `json:"id"`
@@ -61,24 +63,49 @@ func (a *App) interfaces() []networkInterface {
 	return result
 }
 
-func (a *App) remember(id, name, address string) {
+func notifySync(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+// Called with mu held after a committed catalog change.
+func (a *App) catalogChanged() {
+	a.revision++
+	notifySync(a.announceNow)
+}
+
+func (a *App) remember(id, name, address string, revision uint64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if id == "" || id == a.shelf.ID {
 		return
 	}
 	p := a.peers[id]
+	changed := p == nil
 	if p == nil {
 		p = &Peer{ID: id, Name: name, Items: []Item{}}
 		a.peers[id] = p
 	}
 	p.Name = name
-	for _, old := range p.Addresses {
+	if revision != 0 && p.revision != revision {
+		p.revision = revision
+		changed = true
+	}
+	if changed || !p.Online {
+		notifySync(a.refreshNow)
+	}
+	for i, old := range p.Addresses {
 		if old == address {
+			// A live announcement is fresher than a cached network address.
+			copy(p.Addresses[1:i+1], p.Addresses[:i])
+			p.Addresses[0] = address
 			return
 		}
 	}
 	p.Addresses = append([]string{address}, p.Addresses...)
+	notifySync(a.refreshNow)
 	if len(p.Addresses) > 12 {
 		p.Addresses = p.Addresses[:12]
 	}
@@ -108,13 +135,13 @@ func (a *App) discover(ctx context.Context) {
 			if msg.ID == own {
 				continue
 			}
-			a.remember(msg.ID, msg.Name, net.JoinHostPort(from.IP.String(), strconv.Itoa(msg.Port)))
+			a.remember(msg.ID, msg.Name, net.JoinHostPort(from.IP.String(), strconv.Itoa(msg.Port)), msg.Revision)
 			if !msg.Reply {
 				a.mu.RLock()
-				reply := announcement{"linshare-go/1", a.shelf.ID, a.shelf.Name, a.port, true}
+				reply := announcement{"linshare-go/1", a.shelf.ID, a.shelf.Name, a.port, true, a.revision}
 				a.mu.RUnlock()
 				data, _ := json.Marshal(reply)
-				_, _ = conn.WriteToUDP(data, from)
+				_, _ = conn.WriteToUDP(data, &net.UDPAddr{IP: from.IP, Port: 48771})
 			}
 		}
 	}
@@ -131,7 +158,7 @@ func (a *App) discover(ctx context.Context) {
 		interfaces := a.interfaces()
 		active := map[int]bool{}
 		a.mu.RLock()
-		msg := announcement{"linshare-go/1", a.shelf.ID, a.shelf.Name, a.port, false}
+		msg := announcement{"linshare-go/1", a.shelf.ID, a.shelf.Name, a.port, false, a.revision}
 		a.mu.RUnlock()
 		data, _ := json.Marshal(msg)
 		for _, iface := range interfaces {
@@ -170,6 +197,7 @@ func (a *App) discover(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		case <-a.announceNow:
 		}
 	}
 }
@@ -182,14 +210,31 @@ func (a *App) refreshLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		case <-a.refreshNow:
 		}
 	}
 }
-func (a *App) refresh(ctx context.Context) {
-	if !a.refreshMu.TryLock() {
-		return
+func (a *App) discoverAndRefresh(ctx context.Context) error {
+	notifySync(a.announceNow)
+	// Give UDP replies time to reach remember before taking the peer snapshot.
+	timer := time.NewTimer(350 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return a.refresh(ctx)
 	}
-	defer a.refreshMu.Unlock()
+}
+
+func (a *App) refresh(ctx context.Context) error {
+	// A manual refresh must run after an active round, never silently skip it.
+	select {
+	case a.refreshGate <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-a.refreshGate }()
 	a.mu.RLock()
 	peers := make([]Peer, 0, len(a.peers))
 	for _, p := range a.peers {
@@ -198,15 +243,12 @@ func (a *App) refresh(ctx context.Context) {
 		peers = append(peers, copy)
 	}
 	a.mu.RUnlock()
-	limit := make(chan struct{}, 6)
-	done := make(chan struct{}, len(peers))
+	var done sync.WaitGroup
 	for _, p := range peers {
-		limit <- struct{}{}
-		go func(p Peer) { defer func() { <-limit; done <- struct{}{} }(); a.refreshPeer(ctx, p) }(p)
+		done.Add(1)
+		go func(p Peer) { defer done.Done(); a.refreshPeer(ctx, p) }(p)
 	}
-	for range peers {
-		<-done
-	}
+	done.Wait()
 	a.mu.Lock()
 	saved := make([]Peer, 0, len(a.peers))
 	for _, p := range a.peers {
@@ -217,80 +259,119 @@ func (a *App) refresh(ctx context.Context) {
 		log.Print(err)
 	}
 	a.mu.Unlock()
+	return ctx.Err()
 }
-func (a *App) refreshPeer(ctx context.Context, p Peer) {
-	var last error
-	for _, address := range p.Addresses {
-		req, _ := http.NewRequestWithContext(ctx, "GET", "http://"+address+"/v1/catalog", nil)
+
+type catalogResult struct {
+	address string
+	catalog Catalog
+	locked  bool
+	err     error
+}
+
+func (a *App) fetchCatalog(ctx context.Context, p Peer, address string) catalogResult {
+	result := catalogResult{address: address}
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://"+address+"/v1/catalog", nil)
+	if err == nil {
 		req.Header.Set("X-Share-Code", p.Code)
-		res, err := a.client.Do(req)
-		if err != nil {
-			last = err
-			continue
-		}
-		var cat Catalog
-		if res.StatusCode == http.StatusUnauthorized {
-			res.Body.Close()
-			a.mu.Lock()
-			current := a.peers[p.ID]
-			if current == nil {
-				a.mu.Unlock()
-				return
-			}
-			current.Locked = true
-			current.Online = true
-			current.OfflineSince = time.Time{}
-			current.Error = "需要共享码"
-			current.Items = []Item{}
-			a.mu.Unlock()
-			return
-		}
-		if res.StatusCode != 200 {
-			res.Body.Close()
-			last = fmt.Errorf("HTTP %d", res.StatusCode)
-			continue
-		}
-		err = json.NewDecoder(io.LimitReader(res.Body, 16<<20)).Decode(&cat)
-		res.Body.Close()
-		if err != nil {
-			last = err
-			continue
-		}
-		if cat.ID != p.ID {
-			last = fmt.Errorf("设备标识已变化")
-			continue
-		}
-		if cat.Items == nil {
-			cat.Items = []Item{}
-		}
-		a.mu.Lock()
-		current := a.peers[p.ID]
-		if current == nil {
-			a.mu.Unlock()
-			return
-		}
-		// Try the last reachable address first after switching between networks.
-		for i, candidate := range current.Addresses {
-			if candidate == address {
-				current.Addresses[0], current.Addresses[i] = current.Addresses[i], current.Addresses[0]
-				break
+		var res *http.Response
+		res, err = a.client.Do(req)
+		if err == nil {
+			defer res.Body.Close()
+			switch res.StatusCode {
+			case http.StatusUnauthorized:
+				result.locked = true
+			case http.StatusOK:
+				err = json.NewDecoder(io.LimitReader(res.Body, 16<<20)).Decode(&result.catalog)
+				if err == nil && result.catalog.ID != p.ID {
+					err = fmt.Errorf("设备标识已变化")
+				}
+			default:
+				err = fmt.Errorf("HTTP %d", res.StatusCode)
 			}
 		}
-		current.Items = cat.Items
-		current.Name = cat.Name
-		current.Online = true
-		current.OfflineSince = time.Time{}
-		current.Enabled = cat.Enabled
-		current.Locked = false
-		current.Updated = time.Now()
-		current.Error = ""
-		a.mu.Unlock()
+	}
+	result.err = err
+	return result
+}
+
+func (a *App) refreshPeer(parent context.Context, p Peer) {
+	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
+	defer cancel()
+	results := make(chan catalogResult, len(p.Addresses))
+	probe := func(address string) {
+		go func() { results <- a.fetchCatalog(ctx, p, address) }()
+	}
+	if len(p.Addresses) > 0 {
+		probe(p.Addresses[0])
+	}
+	// Keep the normal single-address path cheap; race alternatives if it stalls.
+	fallback := time.NewTimer(150 * time.Millisecond)
+	defer fallback.Stop()
+	startAlternatives := func() {
+		for _, address := range p.Addresses[1:] {
+			probe(address)
+		}
+		fallback.Stop()
+	}
+	startedAlternatives := false
+	var last error
+	var winner *catalogResult
+	for remaining := len(p.Addresses); remaining > 0 && winner == nil; {
+		select {
+		case <-ctx.Done():
+			last = ctx.Err()
+			remaining = 0
+		case <-fallback.C:
+			startAlternatives()
+			startedAlternatives = true
+		case result := <-results:
+			remaining--
+			if result.err == nil {
+				winner = &result
+			} else {
+				last = result.err
+				if !startedAlternatives {
+					startAlternatives()
+					startedAlternatives = true
+				}
+			}
+		}
+	}
+	cancel()
+	if parent.Err() != nil {
 		return
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	current := a.peers[p.ID]
-	if current == nil {
+	if current == nil || current.Code != p.Code {
+		return
+	}
+	if winner != nil {
+		for i, candidate := range current.Addresses {
+			if candidate == winner.address {
+				current.Addresses[0], current.Addresses[i] = current.Addresses[i], current.Addresses[0]
+				break
+			}
+		}
+		current.Online = true
+		current.OfflineSince = time.Time{}
+		current.Locked = winner.locked
+		current.Updated = time.Now()
+		if winner.locked {
+			current.Error = "需要共享码"
+			current.Items = []Item{}
+			return
+		}
+		cat := winner.catalog
+		if cat.Items == nil {
+			cat.Items = []Item{}
+		}
+		current.Items = cat.Items
+		current.Name = cat.Name
+		current.Enabled = cat.Enabled
+		current.Error = ""
 		return
 	}
 	if current.Online || current.OfflineSince.IsZero() {
@@ -333,7 +414,7 @@ func (a *App) connect(address, code string) error {
 	if cat.ID == own {
 		return fmt.Errorf("这是本机地址")
 	}
-	a.remember(cat.ID, cat.Name, address)
+	a.remember(cat.ID, cat.Name, address, 0)
 	a.mu.Lock()
 	a.peers[cat.ID].Code = code
 	p := *a.peers[cat.ID]
