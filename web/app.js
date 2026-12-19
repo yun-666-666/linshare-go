@@ -213,7 +213,33 @@ async function clearOffline(id) {
 }
 const size = n => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : n < 1073741824 ? `${(n / 1048576).toFixed(1)} MB` : `${(n / 1073741824).toFixed(2)} GB`;
 function element(tag, cls, text) { const el = document.createElement(tag); if (cls) el.className = cls; if (text !== undefined) el.textContent = text; return el; }
-function toast(message) { $('toast').textContent = message; $('toast').hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').hidden = true, 4200); }
+function openLabel(kind) { return kind === 'image' ? '打开图片' : kind === 'video' ? '打开视频' : '打开文件'; }
+function toast(message, options) {
+ const el = $('toast');
+ clearTimeout(toastTimer);
+ el.onclick = null;
+ if (options && options.actionLabel && typeof options.onAction === 'function') {
+  el.classList.add('has-action');
+  const label = element('span', 'toast-text', message);
+  const btn = element('button', 'toast-action', options.actionLabel);
+  btn.type = 'button';
+  const trigger = e => {
+   e.stopPropagation();
+   options.onAction();
+  };
+  btn.onclick = trigger;
+  el.onclick = trigger;
+  el.replaceChildren(label, btn);
+ } else {
+  el.classList.remove('has-action');
+  el.replaceChildren(document.createTextNode(message));
+ }
+ el.hidden = false;
+ toastTimer = setTimeout(() => {
+  el.hidden = true;
+  el.onclick = null;
+ }, options?.duration || 4200);
+}
 async function api(path, body, method = 'POST') {
  const res = await fetch(path, {method, headers: {'Content-Type': 'application/json'}, body: body === undefined ? undefined : JSON.stringify(body)});
  if (!res.ok) throw Error(await res.text());
@@ -322,11 +348,26 @@ function buildActions(item, peer, online) {
   else { save.title = '保存为文本文件'; save.setAttribute('aria-label', '保存'); }
   save.href = contentURL(peer, item, true);
   save.download = item.kind === 'text' ? '文字片段.txt' : item.name;
-  save.onclick = e => {
+  save.onclick = async e => {
    if (window.Android) {
     e.preventDefault();
-    Android.download(new URL(save.href).href, save.download, item.kind, item.size);
-    showDownloads();
+    const id = Number(Android.download(new URL(save.href).href, save.download, item.kind, item.size ?? -1));
+    watchDownload(id, item.kind);
+   } else if (document.documentElement.classList.contains('desktop')) {
+    e.preventDefault();
+    const progressTimer = setTimeout(() => toast('正在保存…', {duration: 15000}), 280);
+    try {
+     const saved = await api(`/api/save/${encodeURIComponent(peer)}/${encodeURIComponent(item.id)}`);
+     clearTimeout(progressTimer);
+     toast('保存成功', {
+      actionLabel: openLabel(saved.kind || item.kind),
+      onAction: () => api(`/api/open/${encodeURIComponent(saved.token)}`).catch(err => toast(err.message)),
+      duration: 6000
+     });
+    } catch (err) {
+     clearTimeout(progressTimer);
+     toast(err.message || '保存失败');
+    }
    }
   };
   actions.append(save);
@@ -402,10 +443,10 @@ function render() {
  }
 
  const entries = [];
- if (filter === 'all') for (const item of state.self.items) entries.push({item, peer:'self', name:'我的共享', online:true});
- for (const p of peers) if (filter === 'all' || filter === p.id) for (const item of p.items.filter(item => visibleItem(p, item))) entries.push({item, peer:p.id, name:p.name, online:p.online});
+ if (filter === 'all') for (const item of state.self.items) entries.push({item, peer:'self', name:'我的共享', online:true, order:entries.length});
+ for (const p of peers) if (filter === 'all' || filter === p.id) for (const item of p.items.filter(item => visibleItem(p, item))) entries.push({item, peer:p.id, name:p.name, online:p.online, order:entries.length});
  const matches = entries.filter(({item, name}) => (kindFilter === 'all' || item.kind === kindFilter) && (!query || `${item.text || ''} ${item.name} ${name}`.toLocaleLowerCase().includes(query)));
- matches.sort((a, b) => new Date(b.item.created) - new Date(a.item.created));
+ matches.sort((a, b) => new Date(b.item.created) - new Date(a.item.created) || b.order - a.order);
  $('itemCount').textContent = matches.length;
  $('empty').hidden = matches.length > 0;
  $('emptyText').textContent = query || kindFilter !== 'all' ? '无匹配内容' : '暂无内容';
@@ -714,7 +755,43 @@ if (window.Android && Android.appBackgroundSettings) {
 }
 updateBackgroundWarning();
 
-let downloadView = '';
+let downloadView = '', downloadWatchTimer;
+function findDownloadJob(jobId) {
+ if (!window.Android || !Android.downloadState) return null;
+ try {
+  const data = JSON.parse(Android.downloadState());
+  return data.items.find(j => j.id === jobId) || null;
+ } catch { return null; }
+}
+function watchDownload(jobId, fallbackKind) {
+ clearTimeout(downloadWatchTimer);
+ renderDownloads();
+ if (!(jobId > 0)) return;
+ const startedAt = Date.now();
+ const check = () => {
+  renderDownloads();
+  const job = findDownloadJob(jobId);
+  if (!job) return;
+  if (job.status === 'complete') {
+   toast('保存成功', {
+    actionLabel: openLabel(job.kind || fallbackKind),
+    onAction: () => Android.openDownload(job.id),
+    duration: 6000
+   });
+   return;
+  }
+  if (job.status === 'failed' || job.status === 'unavailable') {
+   toast(job.error || '保存失败');
+   return;
+  }
+  if (Date.now() - startedAt >= 280) {
+   const pct = job.total > 0 ? ` ${Math.min(99, Math.round(job.bytes / job.total * 100))}%` : '';
+   toast(`正在保存${pct}…`, {duration: 15000});
+  }
+  downloadWatchTimer = setTimeout(check, 140);
+ };
+ check();
+}
 function renderDownloads() {
  if (!window.Android || !Android.downloadState) return;
  const snapshot = Android.downloadState();

@@ -78,6 +78,23 @@ public final class AppDownloads {
  private String category(String kind){return "image".equals(kind)?"图片":"video".equals(kind)?"视频":"文件";}
  private String safeName(String name){return name.replaceAll("[\\\\/\\p{Cntrl}]","_");}
  private Job find(String key){for(Job job:jobs)if(job.key.equals(key))return job;return null;}
+ private boolean uriExists(String uri) {
+  if(uri==null||uri.isEmpty())return false;
+  try(Cursor c=context.getContentResolver().query(Uri.parse(uri),new String[]{"_id"},"is_pending=0",null,null)){
+   return c!=null&&c.moveToFirst();
+  }catch(Exception e){return false;}
+ }
+ private static String resolveMime(String name,String rawMime) {
+  String mime=rawMime==null?"":rawMime.split(";",2)[0].trim().toLowerCase(Locale.ROOT);
+  if("application/x-zip-compressed".equals(mime))return "application/zip";
+  int dot=name==null?-1:name.lastIndexOf('.');
+  if(dot>=0&&dot<name.length()-1) {
+   String ext=name.substring(dot+1).toLowerCase(Locale.ROOT);
+   String mapped=android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+   if(mapped!=null&&(mime.isEmpty()||"application/octet-stream".equals(mime)))return mapped;
+  }
+  return mime.isEmpty()?"application/octet-stream":mime;
+ }
 
  public synchronized void importLegacy(JSONArray peers) throws Exception {
   if(!storageError.isEmpty())return;
@@ -102,7 +119,11 @@ public final class AppDownloads {
   if(!"http".equals(source.getScheme())||!"127.0.0.1".equals(source.getHost())||source.getPort()!=48773||parts.size()!=4||!"api".equals(parts.get(0))||!"content".equals(parts.get(1)))throw new IOException("无效的下载地址");
   if(!storageError.isEmpty())throw new IOException(storageError);
   String key=parts.get(2)+"/"+parts.get(3);Job existing=find(key);
-  if(existing!=null){if("failed".equals(existing.status))retry(existing.id);return existing.id;}
+  if(existing!=null){
+   if("complete".equals(existing.status)&&!uriExists(existing.uri)){existing.status="unavailable";existing.uri="";}
+   if("failed".equals(existing.status)||"unavailable".equals(existing.status))retry(existing.id);
+   return existing.id;
+  }
   Job job=new Job();job.id=nextId++;job.key=key;job.url=url;job.name=safeName(name);job.kind=kind;job.total=total;
   SharedPreferences legacy=context.getSharedPreferences("auto-saved",Context.MODE_PRIVATE);
   if(legacy.getLong(key,0)==-1){String old=legacyFile(job.name,kind,total);if(!old.isEmpty()){job.uri=old;job.status="complete";job.bytes=total;String mime=context.getContentResolver().getType(Uri.parse(old));if(mime!=null)job.mime=mime;}}
@@ -120,7 +141,13 @@ public final class AppDownloads {
   }
  }
  public synchronized Intent openIntent(int id) throws IOException {
-  for(Job job:jobs)if(job.id==id&&"complete".equals(job.status)&&!job.uri.isEmpty())return new Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse(job.uri),job.mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_ACTIVITY_NEW_TASK);
+  for(Job job:jobs)if(job.id==id&&"complete".equals(job.status)&&!job.uri.isEmpty()) {
+   if(!uriExists(job.uri)){job.status="unavailable";job.uri="";try{persist();}catch(IOException ignored){}throw new IOException("本地文件已被移动或删除，请重新保存");}
+   Uri uri=Uri.parse(job.uri);String mime=resolveMime(job.name,job.mime);
+   Intent intent=new Intent(Intent.ACTION_VIEW).setDataAndType(uri,mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_ACTIVITY_NEW_TASK);
+   intent.setClipData(ClipData.newRawUri("",uri));
+   return intent;
+  }
   throw new IOException("文件尚未下载完成");
  }
 
@@ -178,7 +205,7 @@ public final class AppDownloads {
    if(connection.getResponseCode()!=200)throw new IOException("下载失败（HTTP "+connection.getResponseCode()+"）");
    synchronized(this) {
     long length=connection.getContentLengthLong();if(job.total<0)job.total=length;
-    String mime=connection.getContentType();if(mime!=null)job.mime=mime.split(";",2)[0];
+    String mime=connection.getContentType();job.mime=resolveMime(job.name,mime);
     if(job.mime.startsWith("image/"))job.kind="image";else if(job.mime.startsWith("video/"))job.kind="video";
     ContentValues values=new ContentValues();values.put(MediaStore.Downloads.DISPLAY_NAME,job.name);values.put(MediaStore.Downloads.MIME_TYPE,job.mime);
     values.put(MediaStore.Downloads.RELATIVE_PATH,Environment.DIRECTORY_DOWNLOADS+"/邻享/"+category(job.kind));values.put(MediaStore.Downloads.IS_PENDING,1);

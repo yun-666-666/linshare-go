@@ -49,6 +49,7 @@ type Peer struct {
 }
 type App struct {
 	mu          sync.RWMutex
+	saveMu      sync.Mutex
 	refreshGate chan struct{}
 	refreshNow  chan struct{}
 	announceNow chan struct{}
@@ -56,6 +57,7 @@ type App struct {
 	dir         string
 	shelf       Shelf
 	peers       map[string]*Peer
+	openPaths   map[string]string
 	port        int
 	uiURL       string
 	saveError   string
@@ -73,7 +75,7 @@ func openApp(dir, name string) (*App, error) {
 	if err := os.MkdirAll(filepath.Join(dir, "files"), 0700); err != nil {
 		return nil, err
 	}
-	a := &App{dir: dir, peers: map[string]*Peer{}, client: &http.Client{Timeout: 6 * time.Second, Transport: &http.Transport{Proxy: nil, DialContext: netDialer.DialContext}, CheckRedirect: func(r *http.Request, via []*http.Request) error { return http.ErrUseLastResponse }}}
+	a := &App{dir: dir, peers: map[string]*Peer{}, openPaths: map[string]string{}, client: &http.Client{Timeout: 6 * time.Second, Transport: &http.Transport{Proxy: nil, DialContext: netDialer.DialContext}, CheckRedirect: func(r *http.Request, via []*http.Request) error { return http.ErrUseLastResponse }}}
 	a.refreshGate = make(chan struct{}, 1)
 	a.refreshNow = make(chan struct{}, 1)
 	a.announceNow = make(chan struct{}, 1)

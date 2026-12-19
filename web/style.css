@@ -557,20 +557,20 @@ a { color: inherit; text-decoration: none; }
  font-size: 12px;
 }
 
-/* Content Cards Grid */
+/* Content Cards Grid (Horizontal Left-to-Right Newest-First) */
 .shelf { flex: 1; }
 .items {
- columns: 2;
- column-gap: 10px;
+ display: grid;
+ grid-template-columns: repeat(2, minmax(0, 1fr));
+ gap: 10px;
+ align-items: start;
 }
 .item {
  --hue: 226;
  --tint: hsl(226 78% 54%);
- display: inline-block;
- vertical-align: top;
+ min-width: 0;
  width: 100%;
- break-inside: avoid;
- margin: 0 0 10px;
+ margin: 0;
  border-radius: 18px;
  background: var(--surface);
  border: 1px solid var(--border);
@@ -1262,7 +1262,11 @@ input[type="checkbox"]:checked::after { transform: translateX(18px); }
  bottom: 86px;
  left: 50%;
  transform: translateX(-50%);
- max-width: min(90vw, 420px);
+ display: inline-flex;
+ align-items: center;
+ justify-content: center;
+ gap: 10px;
+ max-width: min(92vw, 440px);
  padding: 9px 18px;
  border-radius: 999px;
  background: var(--toast-bg);
@@ -1272,6 +1276,31 @@ input[type="checkbox"]:checked::after { transform: translateX(18px); }
  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
  z-index: 40;
  text-align: center;
+}
+#toast.has-action {
+ padding: 6px 7px 6px 16px;
+ cursor: pointer;
+}
+.toast-text {
+ min-width: 0;
+ overflow: hidden;
+ text-overflow: ellipsis;
+ white-space: nowrap;
+}
+.toast-action {
+ flex-shrink: 0;
+ height: 28px;
+ padding: 0 12px;
+ border-radius: 999px;
+ background: var(--accent-grad);
+ color: #ffffff;
+ font-size: 12px;
+ font-weight: 650;
+ white-space: nowrap;
+ box-shadow: 0 2px 8px rgba(59, 102, 245, 0.32);
+}
+@media (hover: hover) {
+ .toast-action:hover { filter: brightness(1.07); }
 }
 
 .visually-hidden {
@@ -1357,14 +1386,16 @@ input[type="checkbox"]:checked::after { transform: translateX(18px); }
  .kind-filter { display: inline-grid; padding: 4px; }
  .kind-filter button { height: 30px; padding: 0 13px; }
  .items {
-  columns: 260px;
-  column-gap: 16px;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 16px;
  }
- .item { margin-bottom: 16px; }
 
  .dock-wrap {
   left: 264px;
   padding: 12px 28px 20px;
+ }
+ #toast {
+  left: calc(50% + 132px);
  }
 }
 

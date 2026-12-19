@@ -65,3 +65,26 @@ func desktopError(message string) {
 		uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(message))),
 		uintptr(unsafe.Pointer(windows.StringToUTF16Ptr("邻享"))), 0x10)
 }
+
+func openLocalFile(path string) error {
+	verb, err := windows.UTF16PtrFromString("open")
+	if err != nil {
+		return err
+	}
+	file, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	r, _, callErr := windows.NewLazySystemDLL("shell32.dll").NewProc("ShellExecuteW").Call(
+		0,
+		uintptr(unsafe.Pointer(verb)),
+		uintptr(unsafe.Pointer(file)),
+		0,
+		0,
+		1,
+	)
+	if r <= 32 {
+		return callErr
+	}
+	return nil
+}

@@ -284,6 +284,32 @@ func (a *App) localHandler() http.Handler {
 		}
 		writeJSON(w, map[string]bool{"ok": true})
 	})
+	mux.HandleFunc("POST /api/save/{peer}/{id}", func(w http.ResponseWriter, r *http.Request) {
+		token, kind, name, err := a.saveManual(r.Context(), "", r.PathValue("peer"), r.PathValue("id"))
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		writeJSON(w, map[string]string{"token": token, "kind": kind, "name": name})
+	})
+	mux.HandleFunc("POST /api/open/{token}", func(w http.ResponseWriter, r *http.Request) {
+		a.mu.RLock()
+		path := a.openPaths[r.PathValue("token")]
+		a.mu.RUnlock()
+		if path == "" {
+			http.NotFound(w, r)
+			return
+		}
+		if _, err := os.Stat(path); err != nil {
+			fail(w, fmt.Errorf("本地文件不存在或已被移动"))
+			return
+		}
+		if err := openLocalFile(path); err != nil {
+			fail(w, fmt.Errorf("无法打开文件：%v", err))
+			return
+		}
+		writeJSON(w, map[string]bool{"ok": true})
+	})
 	mux.HandleFunc("GET /api/content/{peer}/{id}", a.content)
 	mux.Handle("/", webHandler())
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

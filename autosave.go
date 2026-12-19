@@ -41,7 +41,12 @@ func (a *App) autoSaveLoop(ctx context.Context) {
 	ticker := time.NewTicker(4 * time.Second)
 	defer ticker.Stop()
 	for {
+		a.saveMu.Lock()
+		if data, err := os.ReadFile(ledger); err == nil {
+			_ = json.Unmarshal(data, &saved)
+		}
 		a.autoSaveOnce(ctx, root, saved, ledger)
+		a.saveMu.Unlock()
 		select {
 		case <-ctx.Done():
 			return
@@ -96,14 +101,16 @@ func (a *App) autoSaveOnce(ctx context.Context, root string, saved map[string]st
 	a.mu.Unlock()
 }
 
-func (a *App) saveRemote(ctx context.Context, root, peer string, item Item) (string, error) {
-	name := strings.Map(func(r rune) rune {
+func sanitizeSaveName(raw string) string {
+	return strings.Map(func(r rune) rune {
 		if r < 32 || strings.ContainsRune(`<>:"/\|?*`, r) {
 			return '_'
 		}
 		return r
-	}, item.Name)
-	dir := filepath.Join(root, saveCategory(item.Kind))
+	}, raw)
+}
+
+func writeUniqueFile(dir, name string, r io.Reader, expectedSize int64) (string, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return "", err
 	}
@@ -113,24 +120,12 @@ func (a *App) saveRemote(ctx context.Context, root, peer string, item Item) (str
 	}
 	defer os.Remove(f.Name())
 	defer f.Close()
-	req, err := http.NewRequestWithContext(ctx, "GET", a.uiURL+"/api/content/"+url.PathEscape(peer)+"/"+url.PathEscape(item.ID), nil)
+	n, err := io.Copy(f, r)
 	if err != nil {
 		return "", err
 	}
-	res, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer res.Body.Close()
-	if res.StatusCode != 200 {
-		return "", fmt.Errorf("%s：HTTP %d", item.Name, res.StatusCode)
-	}
-	n, err := io.Copy(f, res.Body)
-	if err != nil {
-		return "", err
-	}
-	if n != item.Size {
-		return "", fmt.Errorf("%s 未传完", item.Name)
+	if expectedSize >= 0 && n != expectedSize {
+		return "", fmt.Errorf("%s 未传完", name)
 	}
 	if err := f.Close(); err != nil {
 		return "", err
@@ -154,4 +149,104 @@ func (a *App) saveRemote(ctx context.Context, root, peer string, item Item) (str
 		return "", err
 	}
 	return path, nil
+}
+
+func (a *App) saveRemote(ctx context.Context, root, peer string, item Item) (string, error) {
+	name := sanitizeSaveName(item.Name)
+	dir := filepath.Join(root, saveCategory(item.Kind))
+	req, err := http.NewRequestWithContext(ctx, "GET", a.uiURL+"/api/content/"+url.PathEscape(peer)+"/"+url.PathEscape(item.ID), nil)
+	if err != nil {
+		return "", err
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		return "", fmt.Errorf("%s：HTTP %d", item.Name, res.StatusCode)
+	}
+	return writeUniqueFile(dir, name, res.Body, item.Size)
+}
+
+func (a *App) saveManual(ctx context.Context, root, peer, id string) (string, string, string, error) {
+	if root == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", "", "", err
+		}
+		root = filepath.Join(home, "Downloads", "邻享")
+	}
+	var target *Item
+	a.mu.Lock()
+	if peer == "self" {
+		for _, entry := range a.shelf.Items {
+			if entry.ID == id {
+				copy := entry
+				target = &copy
+				break
+			}
+		}
+	} else if p := a.peers[peer]; p != nil {
+		p.expireItems(time.Now())
+		for _, entry := range p.Items {
+			if entry.ID == id {
+				if entry.Kind != "text" && (!p.Online || !p.Enabled || p.Locked) {
+					a.mu.Unlock()
+					return "", "", "", fmt.Errorf("设备已离线或暂停共享")
+				}
+				copy := entry
+				target = &copy
+				break
+			}
+		}
+	}
+	a.mu.Unlock()
+	if target == nil {
+		return "", "", "", fmt.Errorf("内容不存在或已过期")
+	}
+
+	a.saveMu.Lock()
+	ledger := filepath.Join(a.dir, "saved.json")
+	saved := map[string]string{}
+	if data, err := os.ReadFile(ledger); err == nil {
+		_ = json.Unmarshal(data, &saved)
+	}
+	key := peer + "/" + target.ID
+	savedPath := saved[key]
+	if savedPath != "" {
+		if info, err := os.Stat(savedPath); err != nil || info.IsDir() || (target.Size >= 0 && info.Size() != target.Size) {
+			savedPath = ""
+		}
+	}
+	if savedPath == "" {
+		var err error
+		if target.Kind == "text" {
+			data := target.Text
+			savedPath, err = writeUniqueFile(filepath.Join(root, "文件"), "文字片段.txt", strings.NewReader(data), int64(len(data)))
+		} else if peer == "self" {
+			f, openErr := os.Open(filepath.Join(a.dir, "files", target.ID))
+			if openErr != nil {
+				a.saveMu.Unlock()
+				return "", "", "", openErr
+			}
+			savedPath, err = writeUniqueFile(filepath.Join(root, saveCategory(target.Kind)), sanitizeSaveName(target.Name), f, target.Size)
+			f.Close()
+		} else {
+			savedPath, err = a.saveRemote(ctx, root, peer, *target)
+		}
+		if err != nil {
+			a.saveMu.Unlock()
+			return "", "", "", err
+		}
+		saved[key] = savedPath
+		_ = atomicJSON(ledger, saved)
+	}
+	a.saveMu.Unlock()
+
+	token := randomID()
+	a.mu.Lock()
+	a.openPaths[token] = savedPath
+	a.mu.Unlock()
+	return token, target.Kind, filepath.Base(savedPath), nil
 }

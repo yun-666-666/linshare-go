@@ -196,3 +196,49 @@ func TestAutoSaveAndReopen(t *testing.T) {
 	}
 	receiver.peers[sender.shelf.ID].OfflineSince = time.Now()
 }
+
+func TestManualSaveAndDeduplicate(t *testing.T) {
+	sender, receiver := newTestApp(t), newTestApp(t)
+	img, _ := sender.add("photo.jpg", "image/jpeg", "", strings.NewReader("jpeg-bytes"))
+	txt, _ := sender.add("", "", "保存文本测试", nil)
+	remote := httptest.NewServer(sender.publicHandler())
+	defer remote.Close()
+	if err := receiver.connect(strings.TrimPrefix(remote.URL, "http://"), ""); err != nil {
+		t.Fatal(err)
+	}
+	local := httptest.NewServer(receiver.localHandler())
+	defer local.Close()
+	receiver.uiURL = local.URL
+
+	root := t.TempDir()
+	token1, kind1, name1, err := receiver.saveManual(context.Background(), root, sender.shelf.ID, img.ID)
+	if err != nil || kind1 != "image" || name1 != "photo.jpg" || token1 == "" {
+		t.Fatalf("manual image save failed: %v %s %s", err, kind1, name1)
+	}
+	path1 := receiver.openPaths[token1]
+	if data, err := os.ReadFile(path1); err != nil || string(data) != "jpeg-bytes" {
+		t.Fatalf("saved image content mismatch: %v", err)
+	}
+	// Second manual save while file still exists reuses the existing saved file.
+	token2, _, name2, err := receiver.saveManual(context.Background(), root, sender.shelf.ID, img.ID)
+	if err != nil || name2 != "photo.jpg" || receiver.openPaths[token2] != path1 {
+		t.Fatalf("duplicate manual save created extra file: %v %s", err, name2)
+	}
+	// Removing the file from disk allows re-saving cleanly.
+	_ = os.Remove(path1)
+	token3, _, _, err := receiver.saveManual(context.Background(), root, sender.shelf.ID, img.ID)
+	if err != nil {
+		t.Fatalf("re-save after deletion failed: %v", err)
+	}
+	if _, err := os.Stat(receiver.openPaths[token3]); err != nil {
+		t.Fatalf("re-saved file missing: %v", err)
+	}
+	// Saving text fragment writes 文字片段.txt under 文件/.
+	tokenTxt, kindTxt, nameTxt, err := receiver.saveManual(context.Background(), root, sender.shelf.ID, txt.ID)
+	if err != nil || kindTxt != "text" || nameTxt != "文字片段.txt" {
+		t.Fatalf("manual text save failed: %v %s %s", err, kindTxt, nameTxt)
+	}
+	if data, err := os.ReadFile(receiver.openPaths[tokenTxt]); err != nil || string(data) != "保存文本测试" {
+		t.Fatalf("saved text content mismatch: %v", err)
+	}
+}
